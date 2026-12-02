@@ -7,13 +7,13 @@
     <parent>
         <groupId>io.bosonnetwork</groupId>
         <artifactId>boson-parent</artifactId>
-        <version>3.2.1</version>
+        <version>3.2.2-SNAPSHOT</version>
         <relativePath/>
     </parent>
 
     <groupId>io.bosonnetwork</groupId>
     <artifactId>boson-tools</artifactId>
-    <version>3.2.1</version>
+    <version>3.2.2-SNAPSHOT</version>
     <packaging>pom</packaging>
 
     <name>Boson Tools</name>
