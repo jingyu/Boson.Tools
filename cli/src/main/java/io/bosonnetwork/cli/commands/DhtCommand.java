@@ -32,6 +32,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
+
+import com.fasterxml.jackson.databind.JsonNode;
 
 import picocli.CommandLine.ArgGroup;
 import picocli.CommandLine.Command;
@@ -47,6 +50,7 @@ import io.bosonnetwork.PeerInfo;
 import io.bosonnetwork.Value;
 import io.bosonnetwork.cli.common.CliException;
 import io.bosonnetwork.cli.common.CliGroup;
+import io.bosonnetwork.cli.common.Formats;
 import io.bosonnetwork.cli.common.IdentityFile;
 import io.bosonnetwork.cli.common.Listing;
 import io.bosonnetwork.cli.common.PageOptions;
@@ -57,6 +61,8 @@ import io.bosonnetwork.crypto.CryptoException;
 import io.bosonnetwork.crypto.Signature;
 import io.bosonnetwork.director.client.NodeStatus;
 import io.bosonnetwork.higgs.HiggsNode;
+import io.bosonnetwork.identifier.Card;
+import io.bosonnetwork.identifier.Credential;
 import io.bosonnetwork.json.Json;
 import io.bosonnetwork.web.PaginatedResult;
 
@@ -136,10 +142,7 @@ public class DhtCommand extends CliGroup {
 
 		@Command(name = "value", description = {"Find a value, and show it.",
 				"A value encrypted for your user or this device is decrypted."})
-		public static class ValueCommand extends DirectorCommand {
-			@Parameters(paramLabel = "<value-id>", description = "The value.")
-			Id valueId;
-
+		public static class ValueCommand extends ReadValueCommand {
 			@Option(names = {"-m", "--mode"}, paramLabel = "<mode>", defaultValue = "conservative", description = MODE_DESCRIPTION)
 			LookupOption mode;
 
@@ -158,16 +161,10 @@ public class DhtCommand extends CliGroup {
 						CliException.notFound("No value " + valueId + " was found on the DHT" +
 								(sequence != null ? " at sequence " + sequence + " or newer." : "."), null));
 
-				byte[] plainText = decrypt(context(), value);
-				if (file != null) {
-					byte[] data = plainText != null ? plainText : value.getData();
-					writeNew(file, data);
-				}
-
-				if (output().isJson())
-					output().json(ServiceViews.valueJson(value, plainText));
-				else
-					output().details(ServiceViews.value(value, plainText));
+				byte[] plainText = tryDecrypt(context(), value);
+				if (file != null)
+					writeNew(file, plainText != null ? plainText : value.getData());
+				show(value, plainText);
 			}
 		}
 
@@ -426,18 +423,11 @@ public class DhtCommand extends CliGroup {
 		}
 
 		@Command(name = "show", description = "Show a value the gateway keeps announced for you.")
-		public static class ShowCommand extends DirectorCommand {
-			@Parameters(paramLabel = "<value-id>", description = "The value.")
-			Id valueId;
-
+		public static class ShowCommand extends ReadValueCommand {
 			@Override
 			protected void run() throws Exception {
 				Value value = await(context().higgsNode().getValue(valueId)).orElseThrow(() -> notKept("value", valueId));
-				byte[] plainText = decrypt(context(), value);
-				if (output().isJson())
-					output().json(ServiceViews.valueJson(value, plainText));
-				else
-					output().details(ServiceViews.value(value, plainText));
+				show(value, tryDecrypt(context(), value));
 			}
 		}
 
@@ -587,10 +577,98 @@ public class DhtCommand extends CliGroup {
 		}
 	}
 
-	// Decrypts a value encrypted for the user or this device, when the key is at hand.
-	private static byte[] decrypt(CliContext context, Value value) {
+	// Both 'find value' and 'value show' display a single value.
+	private abstract static class ReadValueCommand extends DirectorCommand {
+		@Parameters(paramLabel = "<value-id>", description = "The value.")
+		Id valueId;
+
+		@Option(names = "--decode", paramLabel = "<format>",
+				description = "Also decode the data as json, cbor, card or credential after any decryption. "
+						+ "The card and credential formats read CBOR and check signatures, including embedded credentials.")
+		Format format;
+
+		enum Format { JSON, CBOR, CARD, CREDENTIAL }
+
+		record DecodedValue(Object data, Boolean genuine, Map<String, Boolean> embeddedCreds) {
+			DecodedValue(Object data, Boolean genuine) {
+				this(data, genuine, Map.of());
+			}
+
+			void addToJson(Map<String, Object> json) {
+				json.put("decoded", data);
+				if (genuine != null)
+					json.put("genuine", genuine);
+				if (!embeddedCreds.isEmpty())
+					json.put("embeddedCredential", embeddedCreds);
+			}
+
+			void addToDetails(Map<String, String> rows) {
+				rows.put("Decoded", Json.toPrettyString(data));
+				if (genuine != null)
+					rows.put("Genuine", Formats.yesNo(genuine));
+				if (!embeddedCreds.isEmpty())
+					rows.put("Embedded Credential", embeddedCreds.entrySet().stream()
+							.map(entry -> Json.toString(entry.getKey()) + ": " + Formats.yesNo(entry.getValue()))
+							.collect(Collectors.joining("\n")));
+			}
+		}
+
+		void show(Value value, byte[] plainText) {
+			DecodedValue decoded = decode(plainText);
+			if (output().isJson()) {
+				Map<String, Object> json = ServiceViews.valueJson(value, plainText);
+				if (decoded != null)
+					decoded.addToJson(json);
+				output().json(json);
+			} else {
+				Map<String, String> rows = ServiceViews.value(value, plainText);
+				if (decoded != null)
+					decoded.addToDetails(rows);
+				output().details(rows);
+			}
+		}
+
+		private DecodedValue decode(byte[] plainText) {
+			if (format == null)
+				return null;
+			if (plainText == null) {
+				output().warning("Cannot decode the value because it is still encrypted.");
+				return null;
+			}
+
+			try {
+				return switch (format) {
+					case JSON -> new DecodedValue(Json.parse(new String(plainText, StandardCharsets.UTF_8), JsonNode.class), null);
+					case CBOR -> new DecodedValue(Json.parse(plainText, JsonNode.class), null);
+					case CARD -> {
+						Card card = Card.parse(plainText);
+						if (card == null)
+							throw new IllegalArgumentException("Expected a CBOR card.");
+
+						// A parsed card can repeat an id. Report yes only if every signature for that id verifies.
+						Map<String, Boolean> embeddedCreds = new LinkedHashMap<>();
+						for (Credential credential : card.getCredentials())
+							embeddedCreds.merge(credential.getId(), credential.isGenuine(), Boolean::logicalAnd);
+						yield new DecodedValue(card, card.isGenuine(), embeddedCreds);
+					}
+					case CREDENTIAL -> {
+						Credential credential = Credential.parse(plainText);
+						if (credential == null)
+							throw new IllegalArgumentException("Expected a CBOR credential.");
+						yield new DecodedValue(credential, credential.isGenuine());
+					}
+				};
+			} catch (IllegalArgumentException e) {
+				output().warning("Cannot decode the value as " + format + ". Check the format passed to --decode.");
+				return null;
+			}
+		}
+	}
+
+	// Returns the clear data, or null when the value is encrypted and cannot be decrypted here.
+	private static byte[] tryDecrypt(CliContext context, Value value) {
 		if (!value.isEncrypted())
-			return null;
+			return value.getData();
 
 		Signature.KeyPair device = context.settings().deviceKeyIfConfigured();
 		Signature.KeyPair user = context.settings().identityKeyIfConfigured();

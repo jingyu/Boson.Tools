@@ -167,7 +167,7 @@ public final class ServiceViews {
 	 * Returns the details of a value.
 	 *
 	 * @param value     the value
-	 * @param plainText the decrypted data of an encrypted value, or {@code null}
+	 * @param plainText the clear data when available, or {@code null}
 	 * @return the details, keyed by label
 	 */
 	public static Map<String, String> value(Value value, byte[] plainText) {
@@ -191,7 +191,7 @@ public final class ServiceViews {
 	 * Returns the JSON of a value. Data is Base64URL, as the Boson JSON encoding writes bytes.
 	 *
 	 * @param value     the value
-	 * @param plainText the decrypted data of an encrypted value, or {@code null}
+	 * @param plainText the clear data when available, or {@code null}
 	 * @return the JSON object
 	 */
 	public static Map<String, Object> valueJson(Value value, byte[] plainText) {
@@ -202,7 +202,7 @@ public final class ServiceViews {
 		json.put("recipient", value.getRecipient());
 		json.put("data", value.getData());
 		json.put("text", value.isEncrypted() ? null : text(value.getData()));
-		if (plainText != null) {
+		if (value.isEncrypted() && plainText != null) {
 			json.put("decrypted", plainText);
 			json.put("decryptedText", text(plainText));
 		}

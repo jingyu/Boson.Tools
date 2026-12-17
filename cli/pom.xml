@@ -119,10 +119,14 @@
             <artifactId>picocli</artifactId>
         </dependency>
 
-        <!-- Optional in boson-api: the configuration file is YAML, and output is JSON. -->
+        <!-- Optional in boson-api. The CLI reads YAML configuration and decodes JSON and CBOR values. -->
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.dataformat</groupId>
+            <artifactId>jackson-dataformat-cbor</artifactId>
         </dependency>
         <dependency>
             <groupId>com.fasterxml.jackson.dataformat</groupId>

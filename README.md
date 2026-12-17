@@ -169,7 +169,12 @@ util keygen | check-key | public-key | sign | hex-to-base58 | base58-to-hex
   value or a peer is named by the key file that signs it (`--key`, created if missing): running the same
   command again updates it with the next sequence number. `announce` without `--key` announces this
   device. `--persistent` has the gateway keep it announced; `dht value` and `dht peer` list and remove
-  what it keeps.
+  what it keeps. On `dht find value <id>` and `dht value show <id>`, add `--decode cbor` or
+  `--decode json` to see the decoded data alongside the original. Use `--decode card` or
+  `--decode credential` to read a CBOR-encoded Boson Card or Credential and check its signature.
+  With `--json`, the result includes `decoded` and, for these signed objects, `genuine`. For a card
+  containing credentials, `embeddedCredential` maps each credential ID to its signature result.
+  Decoding leaves the bytes written by `--output` unchanged.
 - `proxy start` runs the Active Proxy client in the foreground until Ctrl+C, exposing a service on this
   machine at an address of the super node. One runs per device. With `--json` it prints one JSON event
   per line (`connected`, `disconnected`).

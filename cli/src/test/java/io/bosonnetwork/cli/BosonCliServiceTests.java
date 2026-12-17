@@ -29,15 +29,18 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -60,6 +63,8 @@ import io.bosonnetwork.crypto.Hash;
 import io.bosonnetwork.crypto.Random;
 import io.bosonnetwork.crypto.Signature;
 import io.bosonnetwork.director.client.NodeStatus;
+import io.bosonnetwork.identifier.Card;
+import io.bosonnetwork.identifier.Credential;
 import io.bosonnetwork.json.Json;
 import io.bosonnetwork.utils.Base58;
 
@@ -899,12 +904,237 @@ public class BosonCliServiceTests {
 
 		Result exists = cli.run("dht", "find", "value", plain.getId().toBase58String(), "-o", dir.resolve("data").toString());
 		assertEquals(1, exists.exitCode(), exists::toString);
+		assertTrue(exists.out().isEmpty(), exists::toString);
 
 		Result missing = cli.run("dht", "find", "value", Id.random().toBase58String());
 		assertEquals(4, missing.exitCode(), missing::toString);
 
 		Result sequence = cli.run("dht", "find", "value", plain.getId().toBase58String(), "--sequence", "-2");
 		assertEquals(2, sequence.exitCode(), sequence::toString);
+	}
+
+	@Test
+	void decodingCborPreservesTheRawValueAndSavedBytes(@TempDir Path dir) throws Exception {
+		CliRunner cli = device(dir);
+		byte[] bytes = { (byte) 0xfb, (byte) 0xff };
+		var credentials = List.of(Map.of("s", Map.of("name", "Alice")));
+		byte[] data = Json.toBytes(Map.of("id", bytes, "c", credentials));
+		Value value = Value.signedBuilder().data(data).build();
+		String id = value.getId().toBase58String();
+		stub.reply("GET", GATEWAY + "/values/" + id, 200, Json.toString(value));
+
+		Result raw = cli.run("dht", "find", "value", id);
+		assertEquals(0, raw.exitCode(), raw::toString);
+		assertTrue(raw.out().contains("0x"), raw::toString);
+		assertFalse(raw.out().contains("Decoded"), raw::toString);
+
+		Path file = dir.resolve("data.cbor");
+		Result found = cli.run("higgs", "find", "value", id, "--decode", "cbor", "--output", file.toString());
+		assertEquals(0, found.exitCode(), found::toString);
+		assertTrue(found.out().startsWith(raw.out()), found::toString);
+		assertEquals(1, found.out().lines().filter(line -> line.startsWith("Value id:")).count(), found::toString);
+		assertTrue(found.out().contains("Decoded:") && found.out().contains("\"Alice\""), found::toString);
+		assertArrayEquals(data, Files.readAllBytes(file));
+
+		Result json = cli.run("--json", "dht", "find", "value", id, "--decode", "CBOR");
+		assertEquals(0, json.exitCode(), json::toString);
+		// The command must emit a single JSON result even when it also shows decoded data.
+		Map<String, Object> result = Json.objectMapper().readerFor(Json.mapType())
+				.with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(json.out());
+		assertEquals(Json.BASE64_ENCODER.encodeToString(data), result.get("data"));
+		assertFalse(result.containsKey("decrypted"));
+		assertEquals(Map.of("id", Json.BASE64_ENCODER.encodeToString(bytes), "c", credentials), result.get("decoded"));
+
+		Result mismatch = cli.run("dht", "find", "value", id, "--decode", "json");
+		assertEquals(0, mismatch.exitCode(), mismatch::toString);
+		assertEquals(raw.out(), mismatch.out());
+		assertTrue(mismatch.err().contains("Cannot decode the value as JSON"), mismatch::toString);
+	}
+
+	@Test
+	void cardAndCredentialSignaturesAreCheckedIndependently(@TempDir Path dir) {
+		CliRunner cli = device(dir);
+		CryptoIdentity holder = new CryptoIdentity();
+		Credential badge = Credential.builder(new CryptoIdentity()).id("badge").subject(holder.getId())
+				.claim("level", "silver").build();
+		Credential changed = Credential.parse(badge.toString().replace("silver", "gold"));
+		Card card = Card.builder(holder).addCredential("profile", "BosonProfile", "name", "Alice")
+				.addCredential(changed).build();
+		Value value = Value.signedBuilder().identity(holder).data(card.toBytes()).build();
+		String id = value.getId().toBase58String();
+		stub.reply("GET", GATEWAY + "/values/" + id, 200, Json.toString(value));
+
+		Result found = cli.run("--json", "higgs", "find", "value", id, "--decode", "card");
+		assertEquals(0, found.exitCode(), found::toString);
+		assertEquals(Json.parse(card.toString()), found.json().get("decoded"));
+		assertEquals(true, found.json().get("genuine"));
+		assertEquals(Map.of("profile", true, "badge", false), found.json().get("embeddedCredential"));
+
+		Result details = cli.run("dht", "find", "value", id, "--decode", "CARD");
+		assertEquals(0, details.exitCode(), details::toString);
+		assertTrue(details.out().lines().anyMatch(line -> line.matches("Genuine:\\s+yes")), details::toString);
+		assertTrue(details.out().contains("\"profile\": yes"), details::toString);
+		assertTrue(details.out().contains("\"badge\": no"), details::toString);
+
+		Result generic = cli.run("--json", "dht", "find", "value", id, "--decode", "cbor");
+		assertEquals(0, generic.exitCode(), generic::toString);
+		assertFalse(generic.json().containsKey("genuine"));
+		assertFalse(generic.json().containsKey("embeddedCredential"));
+	}
+
+	@Test
+	void repeatedCredentialIdsRequireEverySignatureToVerify(@TempDir Path dir) {
+		CliRunner cli = device(dir);
+		Card card = Card.builder(new CryptoIdentity())
+				.addCredential("original", "Badge", "level", "silver")
+				.addCredential("badge", "Badge", "level", "gold")
+				.build();
+		// The first signature is now invalid, while the second credential still verifies.
+		Card changed = Card.parse(card.toString().replace("\"original\"", "\"badge\""));
+		Value value = Value.immutableBuilder().data(changed.toBytes()).build();
+		String id = value.getId().toBase58String();
+		stub.reply("GET", GATEWAY + "/values/" + id, 200, Json.toString(value));
+
+		Result found = cli.run("--json", "dht", "find", "value", id, "--decode", "card");
+		assertEquals(0, found.exitCode(), found::toString);
+		assertEquals(Json.parse(changed.toString()), found.json().get("decoded"));
+		assertEquals(Map.of("badge", false), found.json().get("embeddedCredential"));
+	}
+
+	@Test
+	void aTamperedCborCardStillShowsItsContents(@TempDir Path dir) {
+		CliRunner cli = device(dir);
+		Card card = Card.builder(new CryptoIdentity()).addService("web", "Web", "https://first.example").build();
+		Card changed = Card.parse(card.toString().replace("first.example", "second.example"));
+		Value value = Value.immutableBuilder().data(changed.toBytes()).build();
+		String id = value.getId().toBase58String();
+		stub.reply("GET", GATEWAY + "/values/" + id, 200, Json.toString(value));
+
+		Result found = cli.run("--json", "dht", "find", "value", id, "--decode", "card");
+		assertEquals(0, found.exitCode(), found::toString);
+		assertEquals(Json.parse(changed.toString()), found.json().get("decoded"));
+		assertEquals(false, found.json().get("genuine"));
+		assertFalse(found.json().containsKey("embeddedCredential"));
+	}
+
+	@Test
+	void credentialGenuinenessChecksTheIssuerSignatureRegardlessOfExpiry(@TempDir Path dir) {
+		CliRunner cli = device(dir);
+		Id deviceId = id(clientDir(dir).resolve("device.identity"));
+		Credential credential = Credential.builder(new CryptoIdentity()).id("badge").subject(deviceId)
+				.validUntil(new Date(0)).claim("level", "silver").build();
+		Value secret = Value.encryptedBuilder().recipient(deviceId).data(credential.toBytes()).build();
+		stub.reply("GET", GATEWAY + "/user/values/" + secret.getId(), 200, Json.toString(secret));
+
+		Result shown = cli.run("--json", "dht", "value", "show", secret.getId().toBase58String(), "--decode", "credential");
+		assertEquals(0, shown.exitCode(), shown::toString);
+		assertEquals(Json.parse(credential.toString()), shown.json().get("decoded"));
+		assertEquals(true, shown.json().get("genuine"));
+
+		Credential changed = Credential.parse(credential.toString().replace("silver", "gold"));
+		Value value = Value.immutableBuilder().data(changed.toBytes()).build();
+		String id = value.getId().toBase58String();
+		stub.reply("GET", GATEWAY + "/values/" + id, 200, Json.toString(value));
+		Result details = cli.run("dht", "find", "value", id, "--decode", "credential");
+		assertEquals(0, details.exitCode(), details::toString);
+		assertTrue(details.out().contains("Decoded:") && details.out().contains("gold"), details::toString);
+		assertTrue(details.out().lines().anyMatch(line -> line.matches("Genuine:\\s+no")), details::toString);
+	}
+
+	@Test
+	void aRepeatedCborKeyThatLeavesTheCardUnchangedPreservesItsSignature(@TempDir Path dir) throws Exception {
+		CliRunner cli = device(dir);
+		Card card = Card.builder(new CryptoIdentity()).build();
+		ByteArrayOutputStream duplicateCbor = new ByteArrayOutputStream();
+		try (var generator = Json.cborFactory().createGenerator(duplicateCbor)) {
+			generator.writeStartObject();
+			generator.writeBinaryField("id", card.getId().getBytes());
+			generator.writeBinaryField("id", card.getId().getBytes());
+			generator.writeNumberField("sat", card.getSignedAt().getTime());
+			generator.writeBinaryField("sig", card.getSignature());
+			generator.writeEndObject();
+		}
+
+		Value value = Value.immutableBuilder().data(duplicateCbor.toByteArray()).build();
+		String id = value.getId().toBase58String();
+		stub.reply("GET", GATEWAY + "/values/" + id, 200, Json.toString(value));
+		Result result = cli.run("--json", "dht", "find", "value", id, "--decode", "card");
+		assertEquals(0, result.exitCode(), result::toString);
+		assertEquals(Json.parse(card.toString()), result.json().get("decoded"));
+		assertEquals(true, result.json().get("genuine"));
+	}
+
+	@Test
+	void malformedIdentifierObjectsHaveNoSignatureResult(@TempDir Path dir) {
+		CliRunner cli = device(dir);
+		for (byte[] data : List.of(Json.toBytes(null), Json.toBytes(Map.of()))) {
+			Value value = Value.immutableBuilder().data(data).build();
+			String id = value.getId().toBase58String();
+			stub.reply("GET", GATEWAY + "/values/" + id, 200, Json.toString(value));
+			for (String format : List.of("card", "credential")) {
+				Result result = cli.run("--json", "dht", "find", "value", id, "--decode", format);
+				assertEquals(0, result.exitCode(), result::toString);
+				assertEquals(Json.BASE64_ENCODER.encodeToString(data), result.json().get("data"));
+				assertFalse(result.json().containsKey("decoded"), result::toString);
+				assertFalse(result.json().containsKey("genuine"), result::toString);
+				assertTrue(result.err().contains("Cannot decode"), result::toString);
+			}
+		}
+	}
+
+	@Test
+	void valuesAreDecodedOnlyAfterDecryption(@TempDir Path dir) {
+		CliRunner cli = device(dir);
+		Id deviceId = id(clientDir(dir).resolve("device.identity"));
+		String data = "[1,true,\"hello\"]";
+		Value secret = Value.encryptedBuilder().recipient(deviceId).data(data).build();
+		String id = secret.getId().toBase58String();
+		stub.reply("GET", GATEWAY + "/user/values/" + id, 200, Json.toString(secret));
+
+		Result shown = cli.run("--json", "dht", "value", "show", id, "--decode", "json");
+		assertEquals(0, shown.exitCode(), shown::toString);
+		assertEquals(data, shown.json().get("decryptedText"));
+		assertEquals(List.of(1, true, "hello"), shown.json().get("decoded"));
+
+		Value other = Value.encryptedBuilder().recipient(Id.of(Signature.KeyPair.random().publicKey().bytes()))
+				.data(data).build();
+		stub.reply("GET", GATEWAY + "/values/" + other.getId(), 200, Json.toString(other));
+		Result sealed = cli.run("--json", "dht", "find", "value", other.getId().toBase58String(), "--decode", "json");
+		assertEquals(0, sealed.exitCode(), sealed::toString);
+		assertFalse(sealed.json().containsKey("decoded"), sealed::toString);
+		assertTrue(sealed.err().contains("encrypted"), sealed::toString);
+	}
+
+	@Test
+	void jsonDecodingUsesBosonParsingAndDistinguishesNullFromFailure(@TempDir Path dir) {
+		CliRunner cli = device(dir);
+		Value nil = Value.immutableBuilder().data("null").build();
+		stub.reply("GET", GATEWAY + "/values/" + nil.getId(), 200, Json.toString(nil));
+		Result json = cli.run("--json", "dht", "find", "value", nil.getId().toBase58String(), "--decode", "json");
+		assertEquals(0, json.exitCode(), json::toString);
+		assertTrue(json.json().containsKey("decoded"), json::toString);
+		assertNull(json.json().get("decoded"));
+
+		Value repeated = Value.immutableBuilder().data("{\"a\":1,\"a\":2}").build();
+		stub.reply("GET", GATEWAY + "/values/" + repeated.getId(), 200, Json.toString(repeated));
+		Result parsed = cli.run("--json", "dht", "find", "value", repeated.getId().toBase58String(), "--decode", "json");
+		assertEquals(0, parsed.exitCode(), parsed::toString);
+		assertEquals(Map.of("a", 2), parsed.json().get("decoded"));
+
+		for (String data : List.of("{", "   ")) {
+			Value value = Value.immutableBuilder().data(data).build();
+			String id = value.getId().toBase58String();
+			stub.reply("GET", GATEWAY + "/values/" + id, 200, Json.toString(value));
+			Result result = cli.run("--json", "dht", "find", "value", id, "--decode", "json");
+			assertEquals(0, result.exitCode(), result::toString);
+			assertEquals(data, result.json().get("text"));
+			assertFalse(result.json().containsKey("decoded"), result::toString);
+			assertTrue(result.err().contains("Cannot decode the value as JSON"), result::toString);
+		}
+
+		Result invalid = cli.run("dht", "find", "value", Id.random().toBase58String(), "--decode", "unknown");
+		assertEquals(2, invalid.exitCode(), invalid::toString);
+		assertTrue(invalid.err().contains("--decode"), invalid::toString);
 	}
 
 	@Test
