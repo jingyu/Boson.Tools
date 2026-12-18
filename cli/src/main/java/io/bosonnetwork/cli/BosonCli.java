@@ -31,6 +31,7 @@ import picocli.CommandLine.Mixin;
 
 import io.bosonnetwork.cli.commands.DeviceCommand;
 import io.bosonnetwork.cli.commands.DhtCommand;
+import io.bosonnetwork.cli.commands.FileTransferCommand;
 import io.bosonnetwork.cli.commands.NodeCommand;
 import io.bosonnetwork.cli.commands.IonStoreCommand;
 import io.bosonnetwork.cli.commands.ProxyCommand;
@@ -60,7 +61,7 @@ import io.bosonnetwork.cli.services.ServiceErrors;
 @Command(name = "boson-cli",
 		description = {"The Boson command line client.",
 				"Registers you with a Boson super node, manages your account and devices, and uses the node's "
-						+ "services: objects, the DHT and the proxy. It also opens peer-to-peer TCP tunnels. The node's services are "
+						+ "services: objects, the DHT and the proxy. It also transfers files and opens TCP tunnels peer-to-peer. The node's services are "
 						+ "found through it.",
 				"",
 				"Getting started:",
@@ -70,7 +71,8 @@ import io.bosonnetwork.cli.services.ServiceErrors;
 				"  boson-cli ionstore put photo.jpg",
 				"  boson-cli proxy start --upstream localhost:8080"},
 		subcommands = {UserCommand.class, DeviceCommand.class, IonStoreCommand.class, DhtCommand.class,
-				ProxyCommand.class, TunnelCommand.class, TurnCommand.class, NodeCommand.class, ConfigCommand.class, IdentityCommand.class, UtilCommand.class,
+				ProxyCommand.class, TunnelCommand.class, FileTransferCommand.Send.class, FileTransferCommand.Receive.class,
+				TurnCommand.class, NodeCommand.class, ConfigCommand.class, IdentityCommand.class, UtilCommand.class,
 				HelpCommand.class})
 public class BosonCli extends DirectorApp {
 	@Mixin

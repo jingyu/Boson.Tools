@@ -322,11 +322,14 @@ public class BosonCliServiceTests {
 	}
 
 	@Test
-	void aMissingDeviceIsExplained(@TempDir Path dir) {
+	void aMissingDeviceIsExplained(@TempDir Path dir) throws Exception {
 		CliRunner cli = user(dir);
+		String peer = Id.random().toBase58String();
+		Path file = Files.writeString(dir.resolve("source.txt"), "contents");
 		for (String[] command : List.of(new String[] { "ionstore", "list" }, new String[] { "dht", "value", "list" },
 				new String[] { "proxy", "start", "--upstream", "localhost:8080" },
-				new String[] { "tunnel", "--offer", "--peer", Id.random().toBase58String(), "--forward" })) {
+				new String[] { "tunnel", "--offer", "--peer", peer, "--forward" },
+				new String[] { "send", "--peer", peer, file.toString() }, new String[] { "receive", "--from", peer })) {
 			Result result = cli.run(command);
 			assertEquals(3, result.exitCode(), () -> String.join(" ", command) + ": " + result);
 			assertTrue(result.err().contains("No device is configured"), result::toString);

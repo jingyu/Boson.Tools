@@ -22,10 +22,6 @@
 
 package io.bosonnetwork.cli.commands;
 
-import java.io.IOException;
-import java.nio.file.AccessDeniedException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -67,7 +63,6 @@ import io.bosonnetwork.datachannel.ChannelException;
 import io.bosonnetwork.datachannel.DataChannelConfig;
 import io.bosonnetwork.datachannel.DataChannelManager;
 import io.bosonnetwork.datachannel.DhtSignalingChannel;
-import io.bosonnetwork.datachannel.IceServerProvider;
 import io.bosonnetwork.datachannel.tunnel.Tunnel;
 import io.bosonnetwork.datachannel.tunnel.TunnelAuthorizer;
 import io.bosonnetwork.datachannel.tunnel.TunnelDecision;
@@ -75,11 +70,8 @@ import io.bosonnetwork.datachannel.tunnel.TunnelEndpoint;
 import io.bosonnetwork.datachannel.tunnel.TunnelMode;
 import io.bosonnetwork.datachannel.tunnel.TunnelPolicy;
 import io.bosonnetwork.datachannel.tunnel.TunnelRequest;
-import io.bosonnetwork.director.client.NodeStatus;
 import io.bosonnetwork.higgs.HiggsNode;
 import io.bosonnetwork.higgs.exceptions.HiggsException;
-import io.bosonnetwork.ice.IceAgent;
-import io.bosonnetwork.quiche.Quiche;
 import io.bosonnetwork.utils.ApplicationLock;
 
 /** Opens or answers peer-to-peer TCP tunnels using this machine's device identity. */
@@ -142,8 +134,8 @@ public class TunnelCommand extends DirectorCommand {
 			throw CliException.usage("Choose another device as the tunnel peer.",
 					"Use " + tool().command("dht id") + " to check each device ID.");
 
-		checkNativeLibraries();
-		ApplicationLock lock = lock(identity.getId());
+		PeerConnections.checkNativeLibraries("tunnel");
+		ApplicationLock lock = PeerConnections.lock(context, identity.getId());
 		HiggsNode node;
 		try {
 			node = context.higgsNode();
@@ -323,27 +315,6 @@ public class TunnelCommand extends DirectorCommand {
 				"Use host:port or [IPv6]:port. The port must be " + (bind ? "0 to 65535." : "1 to 65535."));
 	}
 
-	private static void checkNativeLibraries() {
-		try {
-			Quiche.version();
-			IceAgent.version();
-		} catch (LinkageError e) {
-			throw CliException.config("The tunnel could not load BosonQuiche or BosonIce. " +
-					ErrorReporter.sentence(Causes.describe(e)),
-					"Use the package for this platform, or set -Dboson.quiche.library=<path> and -Dboson.ice.library=<path> in JAVA_OPTS.");
-		}
-	}
-
-	private void configureIce(CliContext context, DataChannelManager.Builder builder) throws Exception {
-		if (context.nodeStatus().getService(NodeStatus.Service.TURN).isEmpty()) {
-			output().warning("The super node does not offer TURN. Trying direct connections with host candidates only.");
-			builder.iceServerProvider(IceServerProvider.none());
-			return;
-		}
-		CliContext.HttpService turn = context.httpService(NodeStatus.Service.TURN, "TURN");
-		builder.iceServer(turn.service().getPeerId(), turn.url().toExternalForm());
-	}
-
 	private void runTunnel(CliContext context, ApplicationLock lock, DhtSignalingChannel signaling,
 			TunnelOptions options, Id userId, CryptoIdentity identity) throws Exception {
 		RunState state = new RunState(identity.getId());
@@ -354,7 +325,7 @@ public class TunnelCommand extends DirectorCommand {
 		try {
 			DataChannelManager.Builder builder = DataChannelManager.builder(context.vertx(), signaling)
 					.userId(userId).deviceIdentity(identity).config(CONFIG);
-			configureIce(context, builder);
+			PeerConnections.configureIce(context, builder, output());
 			if (answer) {
 				approval = options.policy() == null
 						? new InteractiveApproval(terminal()::readLine, output()::warning, state::requestStop) : null;
@@ -491,24 +462,6 @@ public class TunnelCommand extends DirectorCommand {
 			default -> CliException.failed("The tunnel could not connect. " + ErrorReporter.sentence(failure.getMessage()),
 					"Run the command again with --verbose for details.");
 		};
-	}
-
-	private ApplicationLock lock(Id deviceId) {
-		Path stateDir = context().environment().userStateDir();
-		Path file = stateDir.resolve("boson").resolve("client")
-				.resolve("tunnel-" + deviceId + ".lock");
-		try {
-			Files.createDirectories(file.getParent());
-			return new ApplicationLock(file);
-		} catch (IllegalStateException e) {
-			throw new CliException(ExitCode.CONFLICT, "A tunnel command already uses device " + deviceId + ".",
-					"Stop it first, or use a separate registered device identity.");
-		} catch (AccessDeniedException e) {
-			throw CliException.failed("Permission denied while creating the tunnel lock at " + e.getFile() + ".",
-					"Check ownership and write permissions under " + stateDir + ".");
-		} catch (IOException e) {
-			throw CliException.failed("Cannot create the tunnel lock at " + file + ". " + e.getMessage(), null);
-		}
 	}
 
 	private static String modeText(TunnelMode mode) {

@@ -154,6 +154,8 @@ dht value list | show | remove
 dht peer list | show | remove
 proxy start
 tunnel (--offer | --answer)
+send --peer <device-id> <file>
+receive --from <device-id> [-o <file>]
 node id | status
 config init | show | set | unset
 identity create | import | show
@@ -208,6 +210,23 @@ Each side uses its own super node's TURN service when available. If TURN is abse
 warns and tries host candidates. Platform packages include the BosonIce and BosonQuiche libraries.
 For a portable installation, supply matching libraries through `-Dboson.ice.library=<path>` and
 `-Dboson.quiche.library=<path>` in `JAVA_OPTS`.
+
+### Peer-to-peer file transfer
+
+Exchange the registered device IDs from `boson-cli dht id`. The sender can start first and wait for
+the receiving device to answer.
+
+```sh
+boson-cli send --peer "$RECEIVER_ID" ./report.pdf
+boson-cli receive --from "$SENDER_ID"
+```
+
+`receive` saves one file in the current directory with its original filename. Use `-o` to choose a
+different path and `--overwrite` to replace an existing file after verification. `send` reports
+success once the receiver verifies and saves the file. `--wait <seconds>` controls how long either
+side waits for a connection (120 seconds by default). Both use the same Gateway subscriptions, TURN
+discovery, and native libraries as `tunnel`. Use separate device identities to run these commands
+concurrently.
 
 `boson-director-cli`:
 

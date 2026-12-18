@@ -34,6 +34,7 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -73,6 +74,7 @@ import io.bosonnetwork.crypto.Signature;
 import io.bosonnetwork.cwt.Claim;
 import io.bosonnetwork.cwt.SignedCwt;
 import io.bosonnetwork.director.client.NodeStatus;
+import io.bosonnetwork.higgs.HiggsNode;
 import io.bosonnetwork.json.Json;
 
 class BosonCliTunnelTests {
@@ -279,7 +281,7 @@ class BosonCliTunnelTests {
 		return Id.of(Signature.KeyPair.random().publicKey().bytes());
 	}
 
-	private static Id configure(Path dir, StubDirector director) throws Exception {
+	static Id configure(Path dir, StubDirector director) throws Exception {
 		CliRunner cli = cli(dir);
 		assertEquals(0, cli.run("--url", director.url(), "config", "init").exitCode());
 		assertEquals(0, cli.run("identity", "create").exitCode());
@@ -303,7 +305,7 @@ class BosonCliTunnelTests {
 		return future.toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
 	}
 
-	private static final class RunningCommand implements AutoCloseable {
+	static final class RunningCommand implements AutoCloseable {
 		final StringWriter err = new StringWriter();
 		int expectedExitCode;
 		private final BlockingQueue<String> lines = new LinkedBlockingQueue<>();
@@ -345,6 +347,10 @@ class BosonCliTunnelTests {
 			return event;
 		}
 
+		int awaitExit() throws Exception {
+			return exited.get(20, TimeUnit.SECONDS);
+		}
+
 		@Override
 		public void close() throws Exception {
 			if (!exited.isDone())
@@ -355,11 +361,12 @@ class BosonCliTunnelTests {
 	}
 
 	/** Minimal Web Gateway wire fixture with per-device subscriptions and validated DHT values. */
-	private static final class Gateway implements AutoCloseable {
+	static final class Gateway implements AutoCloseable {
 		final StubDirector director;
 		final NetServer echo;
 		final Id turnId = deviceId();
 		final BlockingQueue<SignedCwt> turnRequests = new LinkedBlockingQueue<>();
+		final CompletableFuture<Void> firstValueStored = new CompletableFuture<>();
 		volatile boolean rejectSubscriptions;
 
 		private final Vertx vertx = Vertx.vertx();
@@ -382,6 +389,12 @@ class BosonCliTunnelTests {
 				director.nodeStatus(nodeId, NodeStatus.Service.WEB_GATEWAY, gatewayId.toString(), url + "/gw");
 		}
 
+		HiggsNode createClient(Vertx vertx, Signature.KeyPair key) throws Exception {
+			return HiggsNode.builder().vertx(vertx).deviceKey(key).userId(Id.of(key.publicKey().bytes()))
+					.gatewayPeerId(gatewayId).gatewayUrl(URI.create("http://" + LOOPBACK + ":" + http.actualPort() + "/gw").toURL())
+					.build();
+		}
+
 		private void handle(HttpServerRequest request) {
 			HttpMethod method = request.method();
 			String path = request.path();
@@ -401,6 +414,7 @@ class BosonCliTunnelTests {
 					}
 					String id = value.getId().toString();
 					values.put(id, value);
+					firstValueStored.complete(null);
 					for (DeviceSubscription device : devices.values()) {
 						if (device.targets.contains(id))
 							update(device, id, value);
